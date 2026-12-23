@@ -70,6 +70,7 @@ pub async fn get_agent_client(
 pub struct SshAgentStream {
     #[allow(clippy::type_complexity)]
     writer: Arc<Mutex<Option<tokio::io::WriteHalf<Box<dyn AgentStream + Send + Unpin>>>>>,
+    reader: tokio::task::AbortHandle,
 }
 
 #[napi]
@@ -90,6 +91,8 @@ impl SshAgentStream {
 
     #[napi]
     pub async fn close(&self) -> napi::Result<()> {
+        // The connection stays open until both halves of the stream are dropped
+        self.reader.abort();
         self.writer.lock().await.take();
         Ok(())
     }
@@ -104,7 +107,7 @@ pub async fn connect_agent(
     let (mut r, w) = tokio::io::split(stream);
     let writer = Arc::new(Mutex::new(Some(w)));
 
-    tokio::spawn({
+    let task = tokio::spawn({
         let writer = writer.clone();
         async move {
             loop {
@@ -117,11 +120,20 @@ pub async fn connect_agent(
                             break;
                         }
                     }
-                    Err(_) => break,
+                    Err(_) => {
+                        callback.call(
+                            Ok(Vec::new().into()),
+                            ThreadsafeFunctionCallMode::NonBlocking,
+                        );
+                        break;
+                    }
                 }
             }
             writer.lock().await.take();
         }
     });
-    Ok(SshAgentStream { writer })
+    Ok(SshAgentStream {
+        writer,
+        reader: task.abort_handle(),
+    })
 }
